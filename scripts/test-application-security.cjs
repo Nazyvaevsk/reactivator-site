@@ -1,4 +1,4 @@
-// Entirely offline: real handlers/decoder, synthetic credentials, in-memory relay.
+// Entirely offline: real handlers/decoder, synthetic credentials, in-memory Telegram.
 const assert = require('node:assert/strict');
 const fs = require('node:fs');
 const path = require('node:path');
@@ -9,7 +9,7 @@ const sharp = require('sharp');
 
 function harness(options = {}) {
   const modules = new Map(), calls = [], logs = [];
-  const env = { NODE_ENV: 'production', MASTER_CHAT_ID: 'offline-chat', RELAY_SECRET: 'offline-secret' };
+  const env = { NODE_ENV: 'production', MASTER_CHAT_ID: 'offline-chat', TELEGRAM_TOKEN: 'offline-token' };
   function load(file) {
     file = path.resolve(file);
     if (modules.has(file)) return modules.get(file);
@@ -27,8 +27,8 @@ function harness(options = {}) {
       return require(id);
     }, process: { env, cwd: () => process.cwd() }, Buffer, URL, Request, Response, FormData, File, Blob, AbortSignal,
     setTimeout, clearTimeout, console: { info: value => logs.push(value), error: (...args) => logs.push(args.join(' ')) },
-    fetch: async (_, init) => {
-      calls.push({ method: init.body.get('method'), text: init.body.get('text'), photo: init.body.get('photo') });
+    fetch: async (url, init) => {
+      calls.push({ method: new URL(url).pathname.split('/').pop(), text: init.body.get('text'), photo: init.body.get('photo') });
       if (options.fetch) return options.fetch(init, calls);
       return Response.json({ ok: true });
     } });
@@ -75,7 +75,7 @@ async function main() {
   assert.equal((await h.post()).status, 200); assert.equal(h.calls.length, 1);
   assert.equal((await h.post({}, undefined, {}, crypto.randomUUID())).status, 409);
   assert.equal((await h.post({ description: 'Подмена содержания заявки' })).status, 403);
-  assert.ok(h.logs.every(line => !line.includes('9512345678') && !line.includes('Анна-Мария') && !line.includes('offline-secret')));
+  assert.ok(h.logs.every(line => !line.includes('9512345678') && !line.includes('Анна-Мария') && !line.includes('offline-token')));
 
   const bytes = await sharp({ create: { width: 4, height: 3, channels: 3, background: '#ff8000' } }).jpeg().toBuffer();
   const image = () => new File([bytes], '../untrusted.svg', { type: 'image/svg+xml' });
@@ -121,9 +121,11 @@ async function main() {
   assert.equal((await large.post(repair, new File([Buffer.alloc(10 * 1024 * 1024 + 1)], 'large.jpg'))).status, 400);
   assert.equal(large.calls.length, 0);
 
-  for (const reply of [() => Response.json({ ok: false }), () => new Response('not JSON'), () => Response.json({}), () => { throw Error('network'); }]) {
+  for (const reply of [() => Response.json({ ok: false }), () => new Response('not JSON'), () => Response.json({}), () => { throw Error('https://api.telegram.org/botoffline-token/sendMessage'); }]) {
     const broken = harness({ fetch: reply });
-    assert.ok((await broken.post()).status >= 500);
+    const failure = await broken.post();
+    assert.equal(failure.status, 502);
+    assert.doesNotMatch(await failure.text() + broken.logs.join(' '), /offline-token/);
     assert.equal((await broken.post()).status, 409);
     assert.equal(broken.calls.length, 1, 'never retry ambiguous delivery');
   }
@@ -189,7 +191,7 @@ async function main() {
   assert.equal(Buffer.from(await r2.readR2Sheet('groups/A/sheet_001.svg')).toString(), '<svg/>');
   storageMode = 'missing'; assert.equal(await r2.readR2Sheet('groups/A/sheet_001.svg'), null);
   storageMode = 'error'; await assert.rejects(r2.readR2Sheet('groups/A/sheet_001.svg'), error => error.message === 'Body dimensions storage is unavailable');
-  console.log('PASS: phone, honeypot, validation, Origin limits, deduplication, ten bound photos, retry/concurrency, decoded formats, relay errors, deadlines, expiry and unknown-IP global limits.');
+  console.log('PASS: phone, honeypot, validation, Origin limits, deduplication, ten bound photos, retry/concurrency, decoded formats, Telegram errors, deadlines, expiry and unknown-IP global limits.');
 }
 module.exports = { harness };
 if (require.main === module) main().catch(error => { console.error(error); process.exitCode = 1; });

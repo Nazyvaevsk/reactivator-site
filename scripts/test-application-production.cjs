@@ -1,4 +1,4 @@
-// Run after npm run build. Real Next server over HTTP; no real relay or credentials.
+// Run after npm run build. Real Next server over HTTP; no real Telegram or credentials.
 const assert = require('node:assert/strict');
 const { spawn } = require('node:child_process');
 const path = require('node:path');
@@ -11,10 +11,10 @@ async function main() {
   await new Promise(resolve => listener.listen(0, '127.0.0.1', resolve));
   const port = listener.address().port;
   await new Promise(resolve => listener.close(resolve));
-  const child = spawn(process.execPath, ['--require', path.resolve('scripts/fixtures/relay-preload.cjs'),
+  const child = spawn(process.execPath, ['--require', path.resolve('scripts/fixtures/telegram-preload.cjs'),
     ...(missingSharp ? ['--require', path.resolve('scripts/fixtures/missing-sharp-preload.cjs')] : []),
     'node_modules/next/dist/bin/next', 'start', '--hostname', '127.0.0.1', '--port', String(port)], {
-    env: { ...process.env, NODE_ENV: 'production', MASTER_CHAT_ID: 'offline-chat', RELAY_SECRET: 'offline-secret' },
+    env: { ...process.env, NODE_ENV: 'production', MASTER_CHAT_ID: 'offline-chat', TELEGRAM_TOKEN: 'offline-token' },
     stdio: ['ignore', 'pipe', 'pipe'], windowsHide: true,
   });
   let output = ''; child.stdout.on('data', data => { output += data; }); child.stderr.on('data', data => { output += data; });
@@ -66,8 +66,8 @@ async function main() {
       assert.equal(c.find(n => n.type === 'form'), undefined);
     }
     assert.ok(output.includes('"stage":"complete"'));
-    assert.doesNotMatch(output, /offline-secret|9512345678|Анна/);
-    console.log(`PASS: production Next HTTP + actual form handlers + serialized relay mock, 1/10 photos, lost response/retry; ${process.version}.`);
+    assert.doesNotMatch(output, /offline-token|9512345678|Анна/);
+    console.log(`PASS: production Next HTTP + actual form handlers + serialized Telegram mock, 1/10 photos, lost response/retry; ${process.version}.`);
   } finally {
     child.kill();
     await new Promise(resolve => child.exitCode !== null ? resolve() : child.once('exit', resolve));

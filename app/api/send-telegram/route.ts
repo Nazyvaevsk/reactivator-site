@@ -7,9 +7,6 @@ import { createBodyIssueUrl } from "@/lib/bodyIssue";
 import { getBodyDimensionsGroup } from "@/lib/bodyDimensionsData";
 import { NextRequest, NextResponse } from "next/server";
 
-const RELAY_URL =
-  "https://reactivator-telegram-relay.nazyvaevsk.workers.dev";
-
 const MAX_REQUEST_SIZE = 12 * 1024 * 1024;
 export const runtime = "nodejs";
 
@@ -70,9 +67,9 @@ async function submit(request: NextRequest, context: { stage: string; requestId:
   if (limited) return limited;
   try {
     const chatId = process.env.MASTER_CHAT_ID;
-    const relaySecret = process.env.RELAY_SECRET;
+    const token = process.env.TELEGRAM_TOKEN?.trim();
 
-    if (!chatId || !relaySecret) {
+    if (!chatId || !token) {
       return NextResponse.json(
         { error: "Сервер отправки заявок не настроен" },
         { status: 500 }
@@ -274,7 +271,6 @@ async function submit(request: NextRequest, context: { stage: string; requestId:
         }
 
         const messageForm = new FormData();
-        messageForm.append("method", "sendMessage");
         messageForm.append("chat_id", chatId);
         messageForm.append("text", message);
 
@@ -297,8 +293,8 @@ async function submit(request: NextRequest, context: { stage: string; requestId:
 
         // An ambiguous network failure must not automatically send the text again.
         state.text = "uncertain";
-        context.stage = "relay-message";
-        await sendRelay(messageForm, relaySecret, context);
+        context.stage = "telegram-message";
+        await sendTelegram("sendMessage", messageForm, token, context);
         state.text = "sent";
       }
       if (state.text !== "sent") throw new SubmissionError(403, "Сначала отправьте заявку.");
@@ -311,12 +307,11 @@ async function submit(request: NextRequest, context: { stage: string; requestId:
             throw new SubmissionError(400, "Нарушен порядок или лимит фотографий.");
           }
           const photoForm = new FormData();
-          photoForm.append("method", "sendPhoto");
           photoForm.append("chat_id", chatId);
           photoForm.append("photo", new Blob([new Uint8Array(verifiedPhoto.bytes)], { type: verifiedPhoto.mime }), verifiedPhoto.filename);
           state.uncertainPhotos.add(photoIndex);
-          context.stage = "relay-photo";
-          await sendRelay(photoForm, relaySecret, context);
+          context.stage = "telegram-photo";
+          await sendTelegram("sendPhoto", photoForm, token, context);
           state.uncertainPhotos.delete(photoIndex);
           state.photos.set(photoIndex, verifiedPhoto.hash);
           state.bytes += verifiedPhoto.bytes.length;
@@ -340,12 +335,17 @@ async function submit(request: NextRequest, context: { stage: string; requestId:
 }
 
 // Never retry an ambiguous upstream delivery: Telegram has no idempotency key.
-async function sendRelay(body: FormData, secret: string, context: { stage: string; requestId: string }) {
+async function sendTelegram(
+  method: "sendMessage" | "sendPhoto", body: FormData, token: string,
+  context: { stage: string; requestId: string }
+) {
   let status: number | undefined;
   let kind = "network";
   try {
-    const response = await fetch(RELAY_URL, {
-      method: "POST", headers: { "X-Relay-Secret": secret }, body,
+    // Next.js fetch tracing records full URLs, including the bot token.
+    const directFetch = (fetch as typeof fetch & { _nextOriginalFetch?: typeof fetch })._nextOriginalFetch ?? fetch;
+    const response = await directFetch(`https://api.telegram.org/bot${token}/${method}`, {
+      method: "POST", body, redirect: "error", cache: "no-store",
       signal: AbortSignal.timeout(20_000),
     });
     status = response.status;
@@ -353,7 +353,7 @@ async function sendRelay(body: FormData, secret: string, context: { stage: strin
     const result = await response.json().catch(() => null);
     if (response.ok && result?.ok === true) return;
   } catch { /* Log metadata only; native fetch errors can contain sensitive details. */ }
-  console.error(JSON.stringify({ event: "application_relay_failed", requestId: context.requestId,
+  console.error(JSON.stringify({ event: "application_telegram_failed", requestId: context.requestId,
     stage: context.stage, status, kind }));
   throw new SubmissionError(502, "Доставка не подтверждена. Свяжитесь с мастером, не создавайте новую заявку.");
 }

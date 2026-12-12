@@ -1,4 +1,4 @@
-// Offline security regression checks, using synthetic credentials and mocked R2/relay.
+// Offline security regression checks, using synthetic credentials and mocked R2/Telegram.
 const assert = require('node:assert/strict');
 const fs = require('node:fs');
 const vm = require('node:vm');
@@ -8,7 +8,7 @@ function load(file, mocks = {}) {
   const exports = {};
   const code = ts.transpileModule(fs.readFileSync(file, 'utf8'), {compilerOptions:{module:ts.ModuleKind.CommonJS,target:ts.ScriptTarget.ES2022,esModuleInterop:true}}).outputText;
   vm.runInNewContext(code, { exports, require: id => id === 'server-only' ? {} : mocks[id] ?? (id.startsWith('@/lib/') || id.startsWith('./') ? load('lib/' + id.split('/').pop() + '.ts', mocks) : require(id)),
-    process:{env:{BODY_DIMENSIONS_ACCESS_SECRET:'offline-secret',NODE_ENV:'production',MASTER_CHAT_ID:'test-chat',RELAY_SECRET:'offline-relay'}},
+    process:{env:{BODY_DIMENSIONS_ACCESS_SECRET:'offline-secret',NODE_ENV:'production',MASTER_CHAT_ID:'test-chat',TELEGRAM_TOKEN: 'offline-token'}},
     Buffer,URL,Response,Request,FormData,File,AbortSignal,Blob,setTimeout,clearTimeout,console,fetch:mocks.fetch });
   return exports;
 }
@@ -56,13 +56,13 @@ async function main() {
     assert.equal((await route.GET(new Request(url,{headers:{authorization:'Bearer '+sig,'x-forwarded-for':'192.0.2.50'}}))).status,429);
     assert.equal(reads,before);
   }
-  let relayCalls=0;
+  let telegramCalls=0;
   const limiter=load('lib/rateLimit.ts');
-  const telegram=load('app/api/send-telegram/route.ts',{'@/lib/rateLimit':limiter,'@/lib/bodyIssue':{},'@/lib/bodyDimensionsData':data,'next/server':{NextResponse:Response},fetch:async()=>{relayCalls++;return Response.json({ok:true});}});
+  const telegram=load('app/api/send-telegram/route.ts',{'@/lib/rateLimit':limiter,'@/lib/bodyIssue':{},'@/lib/bodyDimensionsData':data,'next/server':{NextResponse:Response},fetch:async()=>{telegramCalls++;return Response.json({ok:true});}});
   for(const origin of ['', 'null','https://evil.test'])assert.equal((await telegram.POST(new Request('https://example.test',{method:'POST',headers:{origin}}))).status,403);
   for(let i=0;i<30;i++)await telegram.POST(new Request('https://example.test',{method:'POST',headers:{origin:'https://reactivator55.ru','x-forwarded-for':'192.0.2.60'}}));
   assert.equal((await telegram.POST(new Request('https://example.test',{method:'POST',headers:{origin:'https://reactivator55.ru','x-forwarded-for':'192.0.2.60'}}))).status,429);
-  assert.equal(relayCalls,0);
-  console.log('PASS: expiry/reset, IP isolation, spoofed prefixes, IPv6 normalization, capacity release, old query/new header access, limits before R2/relay, origin rejection.');
+  assert.equal(telegramCalls,0);
+  console.log('PASS: expiry/reset, IP isolation, spoofed prefixes, IPv6 normalization, capacity release, old query/new header access, limits before R2/Telegram, origin rejection.');
 }
 main().catch(error=>{console.error(error);process.exitCode=1;});

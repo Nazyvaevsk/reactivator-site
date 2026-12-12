@@ -8,7 +8,7 @@ const env = {
   BODY_DIMENSIONS_ISSUE_SECRET: 'test-only-issue-secret-'.repeat(3),
   BODY_DIMENSIONS_ACCESS_SECRET: 'test-only-access-secret',
   BODY_DIMENSIONS_BASE_URL: 'https://example.test',
-  MASTER_CHAT_ID: '123', RELAY_SECRET: 'test-relay',
+  MASTER_CHAT_ID: '123', TELEGRAM_TOKEN: 'offline-token',
 };
 function load(file, mocks = {}) {
   const source = ts.transpileModule(fs.readFileSync(file, 'utf8'), { compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2022, esModuleInterop: true } }).outputText;
