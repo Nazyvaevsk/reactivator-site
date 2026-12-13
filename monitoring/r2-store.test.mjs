@@ -21,7 +21,7 @@ function fixture(t) {
   const f = { at: 1000, puts: 0, gets: 0, env, secret, lines: ['prefix'], sent: 0, calls: 0 };
   const vars = { TIMEWEB_API_TOKEN: randomUUID(), MONITOR_CHAT_ID: '123',
     MONITOR_TELEGRAM_TOKEN: '123:' + randomUUID() };
-  for (const k of ['LOGS', 'MONITOR', 'OUTBOX', 'TELEGRAM', 'DELIVERY']) vars['MONITOR_HC_' + k] = randomUUID();
+  for (const k of ['API_KEY', 'LOGS', 'MONITOR', 'OUTBOX', 'TELEGRAM', 'DELIVERY']) vars['MONITOR_CRONITOR_' + k] = randomUUID();
   for (const [k,v] of Object.entries(vars)) {
     const old = process.env[k];
     process.env[k] = v;

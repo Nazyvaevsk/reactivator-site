@@ -44,13 +44,16 @@ function compact(s) {
   s.queue = s.queue.filter(q => q.phase !== 'sent' || (q.type === 'commercial' && !q.reviewed));
 }
 
+const publicType = k => k === 'healthchecks' ? 'cronitor_http' : k;
+
 function summary(s) {
   return {
     waiting: s.queue.filter(q => q.phase === 'ready').length,
     uncertain: s.queue.filter(q => q.phase === 'uncertain').map(q => q.id),
     review: s.queue.filter(q => q.type === 'commercial' && !q.reviewed).map(q => q.id),
-    down: Object.keys(s.checks).filter(k => s.checks[k].down),
-    backupPending: s.pendingFail.length,
+    down: Object.keys(s.checks).filter(k => s.checks[k].down).map(publicType),
+    backupHttpPending: s.pendingFail.length,
+    registration: 'unverified', emailDelivery: 'unverified',
   };
 }
 
@@ -60,7 +63,7 @@ export function reconcile(action, id, store = withStore) {
     if (s?.version !== 2) return { error: 'no_outbox' };
     if (action === 'status') {
       return { ...summary(s), items: s.queue.map(q => ({
-        id: q.id, type: q.type, phase: q.phase,
+        id: q.id, type: publicType(q.type), phase: q.phase,
         ...(q.type === 'commercial' ? { counts: q.counts, reviewed: q.reviewed } : { down: q.down }),
         omsk: new Date(q.at).toLocaleString('ru-RU', { timeZone: 'Asia/Omsk' }),
       })) };
@@ -77,20 +80,21 @@ export function reconcile(action, id, store = withStore) {
   });
 }
 
-// Failure is sticky until Healthchecks accepts it. If recovery occurred while
-// offline, signal success on a later cycle, never in the same burst.
+// pendingFail tracks HTTP retries only, never a delivery acknowledgement.
+// Preserve the order of failure and recovery across transport outages.
 async function signal(s, states, ping, save) {
   for (const [key, down] of Object.entries(states)) {
     if (down && !s.pendingFail.includes(key)) s.pendingFail.push(key);
   }
   await save(s);
   const results = await Promise.all(Object.keys(states).map(async key => {
-    const success = await ping(key, s.pendingFail.includes(key));
-    if (success) s.pendingFail = s.pendingFail.filter(k => k !== key);
-    return success;
+    const down = s.pendingFail.includes(key);
+    const result = await ping(key, down);
+    if (down && result === 'http_200_unverified') s.pendingFail = s.pendingFail.filter(k => k !== key);
+    return [key, { signal: down ? 'fail' : 'tick', result }];
   }));
   await save(s);
-  return results.every(Boolean);
+  return Object.fromEntries(results);
 }
 
 async function flush(s, api, save) {
@@ -135,13 +139,14 @@ export function monitorOnce({ transport = fetch, clock = Date.now, observations 
         if (typeof observations[key] === 'boolean') observe(s, key, observations[key], now);
       }
     }
+    // Only five configured destinations. Fold optional probe incidents and
+    // legacy pending flags into Monitor without creating new Cronitor monitors.
+    const extraDown = optional.some(k => s.checks[k]?.down || s.pendingFail.includes(k));
+    s.pendingFail = s.pendingFail.filter(k => !optional.includes(k));
     const states = {
-      monitor: full, logs: full || s.checks.logs.down,
+      monitor: full || extraDown, logs: full || s.checks.logs.down,
       delivery: s.queue.some(q => q.type === 'commercial' && !q.reviewed),
     };
-    for (const key of optional) {
-      if (typeof observations[key] === 'boolean' && !full) states[key] = s.checks[key].down;
-    }
     // signal commits cursor, incidents and pending failure flags together
     // before the first external call. No dependency on Telegram availability.
     const backup = await signal(s, states, api.ping, save);
@@ -149,19 +154,21 @@ export function monitorOnce({ transport = fetch, clock = Date.now, observations 
     if (!full) observe(s, 'telegram', botOK, now);
     await save(s);
     if (botOK) await flush(s, api, save);
-    const channelOK = await signal(s, {
+    const channel = await signal(s, {
       telegram: s.checks.telegram?.down ?? false,
       outbox: full || s.queue.some(q => q.phase !== 'sent'),
     }, api.ping, save);
+    const cronitor = { ...backup, ...channel };
+    const httpFailed = Object.values(cronitor).some(p => p.result !== 'http_200_unverified');
     if (!full) {
       const before = s.queue.length;
-      observe(s, 'healthchecks', backup && channelOK, now);
+      observe(s, 'healthchecks', !httpFailed, now);
       await save(s);
       if (botOK && before === 0 && s.queue.length) await flush(s, api, save);
     }
     return {
       ...(report ?? { source: { status: 'unavailable', reason: 'queue_full' } }),
-      notifications: { ...summary(s), full, backupOK: backup && channelOK, botOK },
+      notifications: { ...summary(s), full, cronitor, httpFailed, botOK },
     };
   });
 }
@@ -170,7 +177,7 @@ export function printResult(output) {
   console.log(JSON.stringify(output));
   const n = output.notifications;
   process.exitCode = output.error || output.source?.status === 'unavailable' ? 2 :
-    n && (!n.backupOK || !n.botOK || n.down.length || n.waiting || n.uncertain.length ||
+    n && (n.httpFailed || !n.botOK || n.down.length || n.waiting || n.uncertain.length ||
       n.review.length || output.source.status === 'degraded') ? 1 : 0;
 }
 

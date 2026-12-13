@@ -1,8 +1,11 @@
+import { cronitor } from './cronitor.mjs';
+
 // No caller-supplied URLs, headers, error bodies or application text.
 export const components = {
   logs: 'Журналы Timeweb',
   telegram: 'Бот оповещений Telegram',
-  healthchecks: 'Резервный канал Healthchecks',
+  // Persisted v2 discriminator. Keep old states and queued items readable.
+  healthchecks: 'HTTP-канал Cronitor',
   site: 'Сайт',
   bot: 'Бот заявок',
   chat: 'Чат владельца',
@@ -23,6 +26,9 @@ function render(item) {
     if (incomplete) text.push('Запросы без результата — ' + incomplete);
     if (errors) text.push('Ошибки обработки — ' + errors);
     text.push('Проверьте чат вручную. Автоматической повторной отправки нет.');
+  } else if (item.type === 'healthchecks') {
+    text.push(item.down ? 'Сбой отправки HTTP-сигналов Cronitor. Проверьте соединение и настройки.'
+      : 'Cronitor снова отвечает HTTP 200. Регистрация событий и доставка писем не проверены.');
   } else {
     text.push(components[item.type] + (item.down ? ' — подтверждён сбой.' : ' — работа восстановлена.'));
     if (!item.down) text.push('Ранее неподтверждённые заявки требуют отдельной проверки.');
@@ -63,17 +69,5 @@ export function channels(transport) {
     return 'unknown';
   }
 
-  const ids = Object.fromEntries(['monitor', 'delivery', 'outbox', 'logs', 'telegram',
-    'site', 'bot', 'chat', 'r2'].map(key => [key, process.env['MONITOR_HC_' + key.toUpperCase()]?.trim().toLowerCase()]));
-  async function ping(key, down) {
-    const id = ids[key];
-    if (!/^[a-f\d]{8}-(?:[a-f\d]{4}-){3}[a-f\d]{12}$/.test(id ?? '') ||
-        Object.values(ids).filter(value => value === id).length !== 1) return false;
-    try {
-      const response = await transport('https://hc-ping.com/' + id + (down ? '/fail' : ''), options());
-      const result = await boundedText(response, 128);
-      return response.status === 200 && result.trim() === 'OK';
-    } catch { return false; }
-  }
-  return { telegram, ping };
+  return { telegram, ping: cronitor(transport) };
 }

@@ -80,7 +80,7 @@ export function supervise({
       crashes = crashed ? Math.min(crashes + 1, 4) : 0;
       const delay = crashed ? Math.min(period * 2 ** (crashes - 1), 900_000)
         : Math.max(15_000, period - (now() - started));
-      log(crashed ? 'crashed' : ['ok', 'attention', 'unavailable'][code]);
+      log(crashed ? 'crashed' : ['cycle_complete_unverified', 'attention', 'unavailable'][code]);
       timer = later(cycle, delay);
     }
     try {

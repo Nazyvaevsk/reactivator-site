@@ -9,7 +9,7 @@ import { monitorOnce, reconcile } from './alerts.mjs';
 import { runOnce } from './timeweb.mjs';
 
 const now = Date.UTC(2026, 11, 13, 21, 15);
-const keys = ['monitor', 'logs', 'delivery', 'telegram', 'outbox', 'site', 'bot', 'chat', 'r2'];
+const keys = ['monitor', 'logs', 'delivery', 'telegram', 'outbox'];
 const failure = id => JSON.stringify({ event: 'application', requestId: id, stage: 'telegram-message', status: 502 });
 
 async function setup(t) {
@@ -18,7 +18,8 @@ async function setup(t) {
   const ids = Object.fromEntries(keys.map(k => [k, randomUUID()]));
   const env = { REACTIVATOR_MONITOR_DIR: dir, TIMEWEB_API_TOKEN: randomUUID(),
     MONITOR_TELEGRAM_TOKEN: '123:' + randomUUID(), MONITOR_CHAT_ID: '-123456789' };
-  for (const k of keys) env['MONITOR_HC_' + k.toUpperCase()] = ids[k];
+  env.MONITOR_CRONITOR_API_KEY = randomUUID();
+  for (const k of keys) env['MONITOR_CRONITOR_' + k.toUpperCase()] = ids[k];
   for (const [key, value] of Object.entries(env)) {
     const old = process.env[key];
     process.env[key] = value;
@@ -35,11 +36,12 @@ async function setup(t) {
       if (f.logsDown) throw Error(env.TIMEWEB_API_TOKEN);
       return Response.json({ app_logs: f.lines, meta: { total: f.lines.length } });
     }
-    if (u.hostname === 'hc-ping.com' && init.method === 'POST' && !init.body) {
-      const k = keys.find(key => ids[key] === u.pathname.split('/')[1]);
-      f.pings.push(k + (u.pathname.endsWith('/fail') ? '-' : '+'));
-      if (f.hcDown) throw Error(url);
-      return new Response(f.hcBad ? 'OK (rate limited)' : 'OK');
+    if (u.origin === 'https://cronitor.link' && init.method === 'POST' && !init.body) {
+      const k = keys.find(key => u.pathname === '/p/' + env.MONITOR_CRONITOR_API_KEY + '/' + ids[key]);
+      if (!k) throw Error('unknown monitor');
+      f.pings.push(k + (u.search === '?state=fail' ? '-' : '+'));
+      if (f.backupDown) throw Error(url);
+      return new Response('OK', { status: f.throttled ? 429 : 200 });
     }
     if (u.hostname !== 'api.telegram.org' || init.method !== 'POST' ||
         !u.pathname.startsWith('/bot' + env.MONITOR_TELEGRAM_TOKEN + '/')) throw Error('unexpected');
@@ -100,6 +102,46 @@ test('new commercial incident once, Omsk time, no client text, separate manual r
   assert.deepEqual(f.pings.filter(p => p.startsWith('delivery')), ['delivery+', 'delivery-', 'delivery-', 'delivery+']);
 });
 
+test('indistinguishable HTTP 200 for a wrong key cannot confirm mail or consume Telegram queue', async t => {
+  const f = await setup(t);
+  await f.run();
+  f.lines.push(failure(f.id));
+  f.botDown = true;
+  process.env.MONITOR_CRONITOR_API_KEY = 'synthetic-wrong-key';
+  const r = await monitorOnce({ clock: () => now, transport: async (url, init) =>
+    new URL(url).hostname === 'cronitor.link' ? new Response('OK') : f.transport(url, init) });
+  assert.equal(r.notifications.registration, 'unverified');
+  assert.equal(r.notifications.emailDelivery, 'unverified');
+  assert.ok(!('backupOK' in r.notifications));
+  assert.deepEqual(r.notifications.cronitor.delivery, { signal: 'fail', result: 'http_200_unverified' });
+  assert.equal(r.notifications.waiting, 1);
+  assert.equal(r.notifications.review.length, 1);
+  assert.equal((await reconcile('status')).items[0].phase, 'ready');
+  f.botDown = false;
+  process.env.MONITOR_CRONITOR_API_KEY = f.env.MONITOR_CRONITOR_API_KEY;
+  const after = await f.run();
+  assert.equal(after.notifications.cronitor.delivery.signal, 'fail');
+  assert.equal(after.notifications.review.length, 1);
+  assert.equal(f.messages.length, 1);
+});
+
+test('v2 retains prior provider queue and pending alarms without a sixth endpoint', async t => {
+  const f = await setup(t);
+  await f.run();
+  const s = JSON.parse(await readFile(f.file, 'utf8'));
+  s.checks.healthchecks = { down: true, streak: 0 };
+  s.queue.push({ id: '0123456789ab', at: now, phase: 'uncertain', type: 'healthchecks', down: true });
+  s.pendingFail = ['site', 'logs'];
+  await writeFile(f.file, JSON.stringify(s));
+  f.pings.length = 0;
+  const r = await f.run();
+  assert.deepEqual(r.notifications.uncertain, ['0123456789ab']);
+  assert.deepEqual(r.notifications.down, ['cronitor_http']);
+  assert.equal((await reconcile('status')).items[0].type, 'cronitor_http');
+  assert.deepEqual(f.pings, ['monitor-', 'logs-', 'delivery+', 'telegram+', 'outbox-']);
+  assert.equal(f.messages.length, 0);
+});
+
 test('Telegram unavailable: independent backup and retained queue across restart', async t => {
   const f = await setup(t);
   await f.run();
@@ -119,32 +161,33 @@ test('Telegram unavailable: independent backup and retained queue across restart
   assert.equal(f.messages.filter(m => m.includes('восстановлена')).length, 1);
 });
 
-test('backup outage, ignored 200 response and recovery are observable in Telegram', async t => {
+test('backup outage, throttling and HTTP recovery are observable in Telegram', async t => {
   const f = await setup(t);
-  f.hcDown = true;
+  f.backupDown = true;
   await f.run();
   assert.equal(f.messages.length, 0);
-  f.hcDown = false;
-  f.hcBad = true;
+  f.backupDown = false;
+  f.throttled = true;
   const down = await f.run();
-  assert.equal(down.notifications.backupOK, false);
+  assert.equal(down.notifications.httpFailed, true);
+  assert.equal(down.notifications.cronitor.monitor.result, 'rate_limited');
   assert.equal(f.messages.length, 1);
   await f.run();
-  f.hcBad = false;
+  f.throttled = false;
   await f.run();
   await f.run();
   assert.equal(f.messages.length, 2);
-  assert.match(f.messages[1], /восстановлена/);
+  assert.match(f.messages[1], /Регистрация событий и доставка писем не проверены/);
 });
 
-test('failed backup signal is delivered before recovery, even after review', async t => {
+test('failed backup signal is attempted before recovery, even after review', async t => {
   const f = await setup(t);
   await f.run();
   f.lines.push(failure(f.id));
-  f.hcDown = true;
+  f.backupDown = true;
   const r = await f.run();
   await reconcile('reviewed', r.notifications.review[0]);
-  f.hcDown = false;
+  f.backupDown = false;
   await f.run();
   await f.run();
   assert.deepEqual(f.pings.filter(p => p.startsWith('delivery')), ['delivery+', 'delivery-', 'delivery-', 'delivery+']);
@@ -163,7 +206,8 @@ test('confirmed outage, no repeat and two successes for recovery; missing probe 
   assert.equal(f.messages.length, 1);
   await f.run({ r2: true });
   assert.equal(f.messages.length, 2);
-  assert.ok(f.pings.includes('r2-') && f.pings.at(-3) === 'r2+');
+  assert.deepEqual(f.pings.filter(p => p.startsWith('monitor')),
+    ['monitor+', 'monitor+', 'monitor+', 'monitor-', 'monitor-', 'monitor-', 'monitor-', 'monitor+']);
 });
 
 test('Timeweb errors before baseline do not prevent watchdog or erase cursor', async t => {
@@ -195,7 +239,7 @@ test('explicit rejection retained and retried, ambiguous POST frozen; no secrets
   assert.equal(f.messages.length, 2);
   assert.ok(f.pings.includes('outbox-'));
   const data = await readFile(f.file, 'utf8') + JSON.stringify([r, f.messages]);
-  for (const text of [...Object.values(f.env), f.id, f.privateText, 'api.telegram.org', 'hc-ping.com']) {
+  for (const text of [...Object.values(f.env), f.id, f.privateText, 'api.telegram.org', 'cronitor.link']) {
     assert.ok(!data.includes(text));
   }
   f.unknown = false;
